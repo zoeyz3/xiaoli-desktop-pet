@@ -1,0 +1,301 @@
+import AppKit
+import MetalKit
+
+private let puffSizes: [CGFloat] = [112, 158, 200, 248]
+private let centerOfPuff = NSPoint(x: 0.5, y: 0.545)
+
+@MainActor
+private func displayForPuff(_ p: NSPoint) -> NSRect {
+    func distance(_ screen: NSScreen) -> CGFloat {
+        let rect = screen.frame
+        let dx = max(rect.minX - p.x, 0, p.x - rect.maxX)
+        let dy = max(rect.minY - p.y, 0, p.y - rect.maxY)
+        return dx * dx + dy * dy
+    }
+    return NSScreen.screens.min(by: { distance($0) < distance($1) })?.visibleFrame
+        ?? NSRect(x: 0, y: 0, width: 1000, height: 768)
+}
+
+private func clampOrigin(_ p: NSPoint, side: CGFloat, area: NSRect) -> NSPoint {
+    NSPoint(x: max(area.minX, min(area.maxX - side, p.x)),
+            y: max(area.minY, min(area.maxY - side, p.y)))
+}
+
+private final class PuffPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+    var area: NSRect { displayForPuff(NSPoint(x: frame.midX, y: frame.midY)) }
+    private var logicalX: CGFloat?
+    func locate(_ p: NSPoint, side: CGFloat, on display: NSRect) {
+        logicalX = nil
+        let origin = clampOrigin(p, side: side, area: display)
+        setFrame(NSRect(origin: origin, size: NSSize(width: side, height: side)), display: true)
+    }
+    func saveLocation() {
+        UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: "lastPlacement")
+    }
+    func goHome() {
+        let screen = NSScreen.main?.visibleFrame ?? area
+        let side = frame.width
+        locate(NSPoint(x: screen.maxX - side - 40, y: screen.minY + 12), side: side, on: screen)
+        saveLocation()
+    }
+    func takeStep(_ delta: CGFloat) -> CGFloat {
+        guard delta.isFinite, delta != 0, frame.width > 0 else { return 0 }
+        // Cocoa may snap the origin to a device pixel. Keep subpixel motion
+        // here, separate from the position deliberately chosen by the user.
+        let old = logicalX ?? frame.minX
+        let width = frame.width
+        let target = NSPoint(x: old + delta * width, y: frame.minY)
+        var next = clampOrigin(target, side: width, area: area)
+        logicalX = next.x
+        let moved = (next.x - old) / width
+        let scale = max(1, backingScaleFactor)
+        next.x = (next.x * scale).rounded() / scale
+        if frame.origin != next { setFrameOrigin(next) }
+        return moved
+    }
+}
+
+private final class PuffHand: NSView {
+    weak var pet: PuffView?
+    var showMenu: (() -> NSMenu)?
+    private var panel: PuffPanel? { window as? PuffPanel }
+    private var tracking: NSTrackingArea?
+    private var hover = false
+    private var hold: (start: NSPoint, origin: NSPoint)?
+    private var moved = false
+    var isHolding: Bool { hold != nil }
+    var passThrough = false
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let next = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect,
+            .mouseEnteredAndExited, .mouseMoved], owner: self, userInfo: nil)
+        addTrackingArea(next)
+        tracking = next
+    }
+    private func normalized(_ point: NSPoint) -> NSPoint {
+        let p = convert(point, from: nil)
+        return NSPoint(x: p.x / max(1, bounds.width), y: p.y / max(1, bounds.height))
+    }
+    private func overPet(_ p: NSPoint) -> Bool {
+        let dx = p.x - centerOfPuff.x, dy = p.y - centerOfPuff.y
+        return dx * dx + dy * dy < 0.385 * 0.385
+    }
+    private func emit(_ kind: String, _ p: NSPoint) {
+        pet?.interact(kind, x: min(1, max(0, p.x)), y: min(1, max(0, p.y)))
+    }
+    private func leave() {
+        if hover { emit("leave", centerOfPuff) }
+        hover = false
+    }
+    private func track(_ p: NSPoint, motion: Bool) {
+        guard let panel, hold == nil else { return }
+        let inside = !passThrough && overPet(p)
+        if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
+        guard inside else { leave(); return }
+        if motion || !hover { emit("move", p) }
+        hover = true
+    }
+    // Local hit testing continues while the window's transparent margins
+    // pass clicks through. No event taps or global input monitors.
+    @objc func checkHitArea() {
+        guard let panel, hold == nil else { return }
+        if passThrough {
+            leave()
+            if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
+        } else {
+            track(normalized(panel.mouseLocationOutsideOfEventStream), motion: false)
+        }
+    }
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseMoved(with event: NSEvent) {
+        track(normalized(event.locationInWindow), motion: true)
+    }
+    override func mouseExited(with event: NSEvent) {
+        if hold == nil { checkHitArea() }
+    }
+    override func mouseDown(with event: NSEvent) {
+        guard let panel, !passThrough else { return }
+        let p = normalized(event.locationInWindow)
+        guard overPet(p) else { checkHitArea(); return }
+        hold = (panel.convertPoint(toScreen: event.locationInWindow), panel.frame.origin)
+        moved = false
+        hover = true
+        emit("down", p)
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let panel, let hold else { return }
+        let cursor = panel.convertPoint(toScreen: event.locationInWindow)
+        let dx = cursor.x - hold.start.x, dy = cursor.y - hold.start.y
+        guard moved || dx * dx + dy * dy >= 9 else { return }
+        moved = true
+        let origin = NSPoint(x: hold.origin.x + dx, y: hold.origin.y + dy)
+        panel.locate(origin, side: panel.frame.width, on: displayForPuff(cursor))
+        emit("drag", normalized(panel.convertPoint(fromScreen: cursor)))
+    }
+    override func mouseUp(with event: NSEvent) {
+        guard hold != nil else { return }
+        if moved { panel?.saveLocation() }
+        hold = nil
+        emit(moved ? "drop" : "tap", normalized(event.locationInWindow))
+        moved = false
+        checkHitArea()
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        guard !passThrough, hold == nil, let menu = showMenu?() else { return }
+        leave()
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+}
+
+@MainActor
+private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var panel: PuffPanel!
+    private var hand: PuffHand!
+    private var pet: PuffView!
+    private var status: NSStatusItem!
+    private var hitTimer: Timer?
+    private var menuShown = false
+    private let prefs = UserDefaults.standard
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            let alert = NSAlert()
+            alert.messageText = "毛团暂时无法启动"
+            alert.informativeText = "此窗口需要可用的 Metal 图形设备。"
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
+        prefs.register(defaults: ["petSize": 158, "allowRoam": true])
+        let side = puffSizes.first(where: { $0 == CGFloat(prefs.integer(forKey: "petSize")) }) ?? 158
+        let rect = NSRect(x: 0, y: 0, width: side, height: side)
+        panel = PuffPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                          backing: .buffered, defer: false)
+        panel.title = "小栗 · 毛团"
+        panel.level = .floating
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.acceptsMouseMovedEvents = true
+        panel.isMovableByWindowBackground = false
+        let host = NSView(frame: rect)
+        panel.contentView = host
+        pet = PuffView(frame: rect, device: device)
+        pet.autoresizingMask = [.width, .height]
+        pet.allowRoam = prefs.bool(forKey: "allowRoam")
+        host.addSubview(pet)
+        hand = PuffHand(frame: rect)
+        hand.autoresizingMask = [.width, .height]
+        hand.pet = pet
+        hand.showMenu = { [weak self] in self?.makeMenu() ?? NSMenu() }
+        host.addSubview(hand)
+        pet.stepWindow = { [weak self] delta in
+            guard let self, self.pet.allowRoam, !self.hand.isHolding, !self.menuShown else { return 0 }
+            return self.panel.takeStep(delta)
+        }
+        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        status.button?.title = "毛团"
+        status.button?.toolTip = "小栗 · 毛团"
+        status.menu = makeMenu()
+        if let raw = prefs.string(forKey: "lastPlacement") {
+            let p = NSPointFromString(raw)
+            panel.locate(p, side: side, on: displayForPuff(NSPoint(x: p.x + side/2, y: p.y + side/2)))
+        } else {
+            panel.goHome()
+        }
+        panel.orderFrontRegardless()
+        hand.checkHitArea()
+        let timer = Timer(timeInterval: 1.0 / 32.0, target: hand!, selector: #selector(PuffHand.checkHitArea),
+                          userInfo: nil, repeats: true)
+        timer.tolerance = 0.005
+        RunLoop.main.add(timer, forMode: .common)
+        hitTimer = timer
+    }
+
+    func applicationDidChangeScreenParameters(_ note: Notification) {
+        guard let panel else { return }
+        panel.locate(panel.frame.origin, side: panel.frame.width, on: panel.area)
+    }
+    func applicationWillTerminate(_ note: Notification) { hitTimer?.invalidate() }
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.delegate = self
+        func add(_ label: String, _ selector: Selector, _ tag: Int = 0) {
+            let item = menu.addItem(withTitle: label, action: selector, keyEquivalent: "")
+            item.target = self
+            item.tag = tag
+        }
+        add("轻跳一下", #selector(jump))
+        add("打个盹", #selector(nap))
+        add("叫醒", #selector(wake))
+        add("自己散步", #selector(toggleRoam), 1)
+        menu.addItem(.separator())
+        for (index, size) in puffSizes.enumerated() {
+            add(["迷你", "小号", "中号", "大号"][index], #selector(resizePet(_:)), Int(size))
+        }
+        menu.addItem(.separator())
+        add("回到角落", #selector(home))
+        add("鼠标穿透", #selector(togglePass), 2)
+        menu.addItem(.separator())
+        add("退出毛团", #selector(quit))
+        return menu
+    }
+    func menuWillOpen(_ menu: NSMenu) {
+        menuShown = true
+        menu.item(withTag: 1)?.state = pet.allowRoam ? .on : .off
+        menu.item(withTag: 2)?.state = hand.passThrough ? .on : .off
+        for size in puffSizes {
+            menu.item(withTag: Int(size))?.state = panel.frame.width == size ? .on : .off
+        }
+    }
+    func menuDidClose(_ menu: NSMenu) { menuShown = false }
+    private func tell(_ action: String) {
+        pet.interact(action, x: centerOfPuff.x, y: centerOfPuff.y)
+    }
+    @objc private func jump() { tell("jump") }
+    @objc private func nap() { tell("nap") }
+    @objc private func wake() { tell("wake") }
+    @objc private func toggleRoam() {
+        pet.allowRoam.toggle()
+        prefs.set(pet.allowRoam, forKey: "allowRoam")
+    }
+    @objc private func togglePass() {
+        hand.passThrough.toggle()
+        hand.checkHitArea()
+    }
+    @objc private func resizePet(_ sender: NSMenuItem) {
+        let side = CGFloat(sender.tag)
+        let origin = NSPoint(x: panel.frame.midX - side/2, y: panel.frame.minY)
+        panel.locate(origin, side: side, on: panel.area)
+        prefs.set(sender.tag, forKey: "petSize")
+        panel.saveLocation()
+        hand.checkHitArea()
+    }
+    @objc private func home() {
+        hand.passThrough = false
+        panel.goHome()
+        panel.orderFrontRegardless()
+        hand.checkHitArea()
+    }
+    @objc private func quit() { NSApp.terminate(nil) }
+}
+
+MainActor.assumeIsolated {
+    let puffApplication = NSApplication.shared
+    let puffDelegate = PuffApp()
+    puffApplication.setActivationPolicy(.accessory)
+    puffApplication.delegate = puffDelegate
+    withExtendedLifetime(puffDelegate) { puffApplication.run() }
+}
