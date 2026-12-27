@@ -38,6 +38,8 @@ struct Motion {
     private var heldClose = false
     private var playing = false, returning = false, sniffing = false
     private var ballSide: Float = 1, throwAt: Float = -10
+    private var chatting = false, thinking = false
+    private var curiousUntil: Float = -10
     private var coat = [SIMD3<Float>]()
     private var coatBefore = SIMD4<Float>.zero
     private var otherBefore = SIMD4<Float>.zero
@@ -128,6 +130,32 @@ struct Motion {
     mutating func interact(_ action:String, x:Float, y:Float) {
         let p=SIMD2<Float>(x*2-1,y*2-1)
         switch action {
+        case "listen", "think", "calm", "happy", "curious", "comfort", "shy":
+            wake()
+            chatting=true
+            thinking=action=="think"
+            stepCount=0
+            distance=0
+            petUntil = -9
+            curiousUntil = -10
+            switch action {
+            case "happy":
+                sparkleAt=elapsed
+                petUntil=elapsed+0.68
+                leaning=1
+                spring(peak:0.165)
+            case "comfort", "shy":
+                heartAt=elapsed
+                leaning=action=="comfort" ? -1:1
+                petUntil=elapsed+(action=="comfort" ? 1.85:1.2)
+            case "curious": curiousUntil=elapsed+1.8
+            default: break
+            }
+        case "quiet":
+            chatting=false
+            thinking=false
+            curiousUntil = -10
+            nextWalk=elapsed+5
         case "sniff":
             if !sniffing {wake()}
             sniffing=true
@@ -256,7 +284,7 @@ struct Motion {
         let dt=max(0,min(0.085,seconds))
         elapsed+=dt
         let t=elapsed
-        if t>nextNap && !held && !playing && !sniffing && t-lastMove>6 {rest(random(15,30))}
+        if t>nextNap && !held && !playing && !sniffing && !chatting && t-lastMove>6 {rest(random(15,30))}
         if held && !dragging && !heldClose && t-strokeStart>0.62 {
             heldClose=true
             heartAt=t
@@ -272,7 +300,7 @@ struct Motion {
             look=SIMD2<Float>(sign*random(0.10,0.73),random(-0.51,0.39))
             nextLook=t+random(2.3,5.8)
         }
-        if t>nextWalk && !hover && !held && !asleep && roaming && !rubbing && !playing && !sniffing {
+        if t>nextWalk && !hover && !held && !asleep && roaming && !rubbing && !playing && !sniffing && !chatting {
             if stepCount==0 {
                 if abs(offset)>0.11 { heading=offset>0 ? -1:1 }
                 stepCount=random(0,1)>0.3 ? 2:1
@@ -305,6 +333,9 @@ struct Motion {
         let drift=distance*jumping
         let focus:SIMD2<Float> = inside ? target*SIMD2<Float>(1.50,1.19) : look
         var gaze=focus
+        if chatting && !inside && !held {
+            gaze=SIMD2(thinking ? 0.54*sin(t*2.8) : look.x*0.45, thinking ? -0.86 : -0.45)
+        }
         if playing && !held {
             let flight=min(1,(t-throwAt)/(returning ? 0.56:0.50))
             gaze=SIMD2(ballSide*0.96,0.54-0.65*sin(.pi*flight))
@@ -326,7 +357,8 @@ struct Motion {
         let idleLean:Float = -0.082 + 0.075*sin(t*0.83)+0.066*sin(t*1.75)
         let sweetLean:Float = (leaning==0 ? -1:leaning)*(0.28+0.057*sin(t*5.4))
         let tip=(idleLean+gaze.x*0.16)*(1-happy)+happy*sweetLean
-        let tilt=tip*(1-z)-z*0.052+drift*1.22
+        let question:Float = t<curiousUntil ? 0.36 : (thinking ? 0.18*sin(t*2.8) : 0)
+        let tilt=(tip+question)*(1-z)-z*0.052+drift*1.22
         pose.figure.y=damp(pose.figure.y,tilt,0.17,dt)
         pose.figure.z=damp(pose.figure.z,gaze.x*0.218,0.121,dt)
         pose.figure.w=damp(pose.figure.w,gaze.y*0.178-happy*0.073,0.129,dt)

@@ -58,12 +58,40 @@ private final class PuffPanel: NSPanel {
     }
 }
 
+private final class TalkButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 private final class PuffHand: NSView {
     weak var pet: PuffView?
     var showMenu: (() -> NSMenu)?
     var onPhoto: ((URL) -> Void)?
     var onDouble: (() -> Void)?
     var onDragStart: (() -> Void)?
+    var onChat: (() -> Void)?
+    var onRelocate: (() -> Void)?
+    private let talk = TalkButton()
+    func installTalkButton() {
+        talk.frame = NSRect(x: bounds.width - 31, y: 4, width: 26, height: 23)
+        talk.autoresizingMask = [.minXMargin, .maxYMargin]
+        talk.title = ""
+        talk.image = NSImage(systemSymbolName:"ellipsis", accessibilityDescription:nil)
+        talk.contentTintColor = NSColor(srgbRed:0.48, green:0.27, blue:0.12, alpha:1)
+        talk.imagePosition = .imageOnly
+        talk.isBordered = false
+        talk.wantsLayer = true
+        talk.layer?.cornerRadius = 11
+        talk.layer?.backgroundColor = NSColor(srgbRed:1, green:0.96, blue:0.88, alpha:0.99).cgColor
+        talk.layer?.borderColor = NSColor(srgbRed:0.8, green:0.58, blue:0.32, alpha:0.42).cgColor
+        talk.layer?.borderWidth = 0.8
+        talk.toolTip = "和小栗聊聊"
+        talk.setAccessibilityLabel("和小栗聊聊")
+        talk.target = self
+        talk.action = #selector(talkNow)
+        talk.isHidden = true
+        addSubview(talk)
+    }
+    @objc private func talkNow() { onChat?() }
     private var panel: PuffPanel? { window as? PuffPanel }
     private var tracking: NSTrackingArea?
     private var hover = false
@@ -97,13 +125,18 @@ private final class PuffHand: NSView {
     private func leave() {
         if hover { emit("leave", centerOfPuff) }
         hover = false
+        talk.isHidden = true
     }
     private func track(_ p: NSPoint, motion: Bool) {
         guard let panel, hold == nil else { return }
-        let inside = !passThrough && overPet(p)
+        let over = overPet(p)
+        // Keep a continuous route to the small button, even at the largest size.
+        let reaching = hover && p.x > 0.58 && p.x <= 1 && p.y >= 0 && p.y < 0.38
+        let inside = !passThrough && (over || reaching)
         if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
         guard inside else { leave(); return }
-        if motion || !hover { emit("move", p) }
+        talk.isHidden = false
+        if over && (motion || !hover) { emit("move", p) }
         hover = true
     }
     // Local hit testing continues while the window's transparent margins
@@ -142,6 +175,7 @@ private final class PuffHand: NSView {
         moved = true
         let origin = NSPoint(x: hold.origin.x + dx, y: hold.origin.y + dy)
         panel.locate(origin, side: panel.frame.width, on: displayForPuff(cursor))
+        onRelocate?()
         emit("drag", normalized(panel.convertPoint(fromScreen: cursor)))
     }
     override func mouseUp(with event: NSEvent) {
@@ -209,6 +243,7 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = UserDefaults.standard
     private let pebble = Pebble()
     private var photoTask: Task<Void, Never>?
+    private var conversation: ChatBubble!
 
     func applicationDidFinishLaunching(_ note: Notification) {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -245,6 +280,11 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hand = PuffHand(frame: rect)
         hand.autoresizingMask = [.width, .height]
         hand.pet = pet
+        conversation = ChatBubble(host: panel)
+        conversation.onMood = { [weak self] in self?.tell($0) }
+        hand.installTalkButton()
+        hand.onChat = { [weak self] in self?.chat() }
+        hand.onRelocate = { [weak self] in self?.placeBubble() }
         hand.showMenu = { [weak self] in self?.makeMenu() ?? NSMenu() }
         hand.registerForDraggedTypes([.fileURL])
         hand.onDouble = { [weak self] in self?.play() }
@@ -255,12 +295,13 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         host.addSubview(hand)
         pet.stepWindow = { [weak self] delta in
-            guard let self, self.pet.allowRoam, !self.hand.isHolding, !self.menuShown else { return 0 }
+            guard let self, self.pet.allowRoam, !self.hand.isHolding, !self.menuShown,
+                  !self.conversation.isVisible else { return 0 }
             return self.panel.takeStep(delta)
         }
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "毛团"
-        status.button?.toolTip = "双击玩石子 · 按住抱抱 · 滚动挠痒 · 拖入照片喂颜色"
+        status.button?.toolTip = "点省略号聊天 · 双击玩石子 · 按住抱抱 · 拖入照片喂颜色"
         status.menu = makeMenu()
         if let raw = prefs.string(forKey: "lastPlacement") {
             let p = NSPointFromString(raw)
@@ -275,16 +316,37 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer.tolerance = 0.005
         RunLoop.main.add(timer, forMode: .common)
         hitTimer = timer
+        installEditMenu()
     }
 
+    // Accessory apps have no nib. Supply text editing shortcuts for the
+    // field editor, including paste in the secure API settings field.
+    private func installEditMenu() {
+        let bar = NSMenu()
+        bar.addItem(withTitle: "小栗", action: nil, keyEquivalent: "").submenu = NSMenu()
+        let edit = NSMenu(title:"编辑")
+        bar.addItem(withTitle:"编辑", action:nil, keyEquivalent:"").submenu = edit
+        for (label, selector, key) in [("剪切",#selector(NSText.cut(_:)),"x"),
+                                      ("复制",#selector(NSText.copy(_:)),"c"),
+                                      ("粘贴",#selector(NSText.paste(_:)),"v"),
+                                      ("全选",#selector(NSText.selectAll(_:)),"a")] {
+            edit.addItem(withTitle:label, action:selector, keyEquivalent:key)
+        }
+        NSApp.mainMenu = bar
+    }
+    private func placeBubble() {
+        if conversation?.isVisible == true { conversation.position() }
+    }
     func applicationDidChangeScreenParameters(_ note: Notification) {
         guard let panel else { return }
         pebble.stop()
         panel.locate(panel.frame.origin, side: panel.frame.width, on: panel.area)
+        placeBubble()
     }
     func applicationWillTerminate(_ note: Notification) {
         hitTimer?.invalidate()
         photoTask?.cancel()
+        conversation?.hide()
         pebble.stop()
     }
     private func makeMenu() -> NSMenu {
@@ -295,6 +357,10 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             item.tag = tag
         }
+        add("和小栗聊聊…", #selector(chat))
+        add("小栗的记忆…", #selector(memories))
+        add("聊天 API 设置…", #selector(configure))
+        menu.addItem(.separator())
         add("玩石子（双击）", #selector(play), 3)
         add("喂一张照片…", #selector(choosePhoto))
         add("恢复奶油色", #selector(clearCoat), 4)
@@ -335,8 +401,14 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func tell(_ action: String) {
         pet.interact(action, x: centerOfPuff.x, y: centerOfPuff.y)
     }
+    @objc private func chat() {
+        pebble.stop()
+        conversation.show()
+    }
+    @objc private func memories() { conversation.showLibrary() }
+    @objc private func configure() { conversation.showSettings() }
     @objc private func jump() { tell("jump") }
-    @objc private func nap() { pebble.stop(); tell("nap") }
+    @objc private func nap() { conversation.hide(); pebble.stop(); tell("nap") }
     @objc private func wake() { tell("wake") }
     @objc private func play() {
         if pebble.isPlaying { pebble.stop(); return }
@@ -389,6 +461,7 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let side = CGFloat(sender.tag)
         let origin = NSPoint(x: panel.frame.midX - side/2, y: panel.frame.minY)
         panel.locate(origin, side: side, on: panel.area)
+        placeBubble()
         prefs.set(sender.tag, forKey: "petSize")
         panel.saveLocation()
         hand.checkHitArea()
@@ -397,6 +470,7 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pebble.stop()
         hand.passThrough = false
         panel.goHome()
+        placeBubble()
         panel.orderFrontRegardless()
         hand.checkHitArea()
     }

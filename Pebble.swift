@@ -142,10 +142,8 @@ final class Pebble {
         phase = next
         started = ProcessInfo.processInfo.systemUptime
         let clock = Timer(timeInterval: delay > 0 ? delay : 1 / 60, repeats: delay == 0) { [weak self] clock in
-            MainActor.assumeIsolated {
-                guard let self, clock.isValid else { clock.invalidate(); return }
-                self.tick()
-            }
+            guard let self, clock.isValid else { clock.invalidate(); return }
+            MainActor.assumeIsolated { self.tick() }
         }
         timer = clock
         RunLoop.main.add(clock, forMode: .common)
