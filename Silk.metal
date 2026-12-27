@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
-struct Pose { float4 frame,figure,face,paw,motion; };
+struct Pose { float4 frame,figure,face,paw,motion,first,second,effects; };
 struct V { float4 position [[position]]; float2 uv; };
 struct Hair { float4 position [[position]]; float4 color; float edge; };
 constant float TAU = 6.28318530718f;
@@ -37,6 +37,16 @@ float3 baseTone(float2 p,float z,float layer,constant Pose& u) {
     float3 color=mix(float3(.774,.451,.256),float3(1.,.865,.666),smoothstep(-.2,.85,light));
     color=mix(color,float3(1.,.967,.866),.48*smoothstep(.80,1.05,light));
     color+=float3(.019,.011,.009)*bell(p.y);
+    if (u.first.w>0.) {
+        float ribbons=.055*sin(9.*p.x+6.*p.y)+.041*sin(15.*p.y);
+        float patch=smoothstep(.03,.93,-p.x-.54*p.y+ribbons);
+        float echo=smoothstep(.14,.89,p.x-.29*p.y-ribbons);
+        float3 shine=float3(.69+.34*light)+.055*layer;
+        float3 fresh=mix(u.first.rgb,float3(1.),.17+.12*light);
+        float3 earlier=mix(u.second.rgb,float3(1.),.19+.12*light);
+        color=mix(color,fresh*shine,patch*u.first.w);
+        color=mix(color,earlier*shine,echo*u.second.w);
+    }
     float2 cheeks=(float2(abs(p.x),p.y)-float2(.51,.25))/float2(.26,.18);
     color-=float3(.0,.09,.08)*soft(cheeks)*(.22+.78*u.motion.z);
     return color;
@@ -142,6 +152,44 @@ fragment float4 threadColor(Hair in [[stage_in]]){
     return in.color*(1.-smoothstep(.03,1.,abs(in.edge)));
 }
 
+// The hearts and motes drift independently of the squashed body.
+float4 heart(float2 pt,float t,float side,float size) {
+    if (t<=0. || t>=1.) return float4(0.);
+    float2 pos=float2(side*(.39+.25*t+.043*sin(t*7.)),-.33-.51*t);
+    float w=smoothstep(0.,.17,t)*(1.-smoothstep(.64,1.,t));
+    float2 q=spin(pt-pos,.28*side)/(size*(.68+.32*w));
+    q.y+=.68*sqrt(abs(q.x))-.32;
+    float d=length(q*float2(1.,1.11));
+    float3 coral=mix(float3(1.,.33,.36),float3(1.,.69,.69),saturate(.40-.57*q.y));
+    coral+=.28*soft((q+float2(.46,.47))/.22);
+    float4 rim=premul(float3(1.,.94,.82),w*.85*(1.-smoothstep(.90,1.11,d)));
+    return over(premul(coral,w*(1.-smoothstep(.76,.91,d))),rim);
+}
+float4 spark(float2 pt,float t,float2 pos,float3 tint) {
+    if (t<=0. || t>=1.) return float4(0.);
+    float w=sin(3.14159*t);
+    float2 q=(pt-pos-float2(.036*sin(7.*t),-.36*t))/float2(.078,.11);
+    float2 r=sqrt(abs(q));
+    float alpha=1.-smoothstep(.74*w,1.15*w+.01,r.x+r.y);
+    float4 glow=premul(mix(tint,float3(1.),.25),.69*w*soft(q));
+    return over(premul(float3(1.,1.,.94),alpha),glow);
+}
+float4 response(float2 pt,constant Pose& u) {
+    float4 result=0.;
+    if(u.effects.x>0.) {
+        float t=1.-u.effects.x;
+        result=over(heart(pt,t*1.17,-1.,.098),heart(pt,(t-.20)*1.25,1.,.072));
+    }
+    if(u.effects.y>0.) {
+        float t=1.-u.effects.y;
+        float3 glow=u.first.w>.01 ? u.first.rgb : float3(1.,.63,.14);
+        result=over(spark(pt,t*1.43,float2(-.68,-.13),glow),result);
+        result=over(spark(pt,(t-.15)*1.4,float2(.39,-.54),glow),result);
+        result=over(spark(pt,(t-.31)*1.46,float2(-.29,-.52),glow),result);
+        result=over(spark(pt,(t-.43)*1.76,float2(.69,-.05),glow),result);
+    }
+    return result;
+}
 fragment float4 eyes(V in [[stage_in]],constant Pose& u [[buffer(0)]]) {
     float open=saturate(u.face.x);
     float smile=u.face.y;
@@ -158,7 +206,8 @@ fragment float4 eyes(V in [[stage_in]],constant Pose& u [[buffer(0)]]) {
     float2 q=delta/faceR;
     float2 cheek=(delta-float2(side*.078,.091))/float2(.108,.057);
     float4 blush=premul(float3(1.,.491,.448),soft(cheek)*(.32+.24*smile-.21*u.motion.y));
-    if(dot(q,q)>13.)return blush;
+    float4 responseLayer=response(in.uv,u);
+    if(dot(q,q)>13.)return over(responseLayer,blush);
     float focus=smoothstep(.0,.68,open);
     // A shallow depression in the coat, small amber eyes, two softbox reflections.
     float2 irisQ=q/float2(.97,.16+.94*open);
@@ -180,7 +229,7 @@ fragment float4 eyes(V in [[stage_in]],constant Pose& u [[buffer(0)]]) {
     float lid=bell(v/(.068+.078*taper))*taper;
     float4 closed=over(premul(float3(.305,.143,.073),lid*.98),
        premul(float3(.53,.256,.12),.48*taper*bell((v-.066)/.36)));
-    return over(closed*(1.-smoothstep(.0,.36,open)),over(iris,over(socket,blush)));
+    return over(responseLayer,over(closed*(1.-smoothstep(.0,.36,open)),over(iris,over(socket,blush))));
 }
 
 // Tent reconstruction in premultiplied RGBA for the fine perimeter hairs.

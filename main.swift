@@ -1,5 +1,6 @@
 import AppKit
 import MetalKit
+import UniformTypeIdentifiers
 
 private let puffSizes: [CGFloat] = [112, 158, 200, 248]
 private let centerOfPuff = NSPoint(x: 0.5, y: 0.545)
@@ -60,6 +61,9 @@ private final class PuffPanel: NSPanel {
 private final class PuffHand: NSView {
     weak var pet: PuffView?
     var showMenu: (() -> NSMenu)?
+    var onPhoto: ((URL) -> Void)?
+    var onDouble: (() -> Void)?
+    var onDragStart: (() -> Void)?
     private var panel: PuffPanel? { window as? PuffPanel }
     private var tracking: NSTrackingArea?
     private var hover = false
@@ -134,6 +138,7 @@ private final class PuffHand: NSView {
         let cursor = panel.convertPoint(toScreen: event.locationInWindow)
         let dx = cursor.x - hold.start.x, dy = cursor.y - hold.start.y
         guard moved || dx * dx + dy * dy >= 9 else { return }
+        if !moved { onDragStart?() }
         moved = true
         let origin = NSPoint(x: hold.origin.x + dx, y: hold.origin.y + dy)
         panel.locate(origin, side: panel.frame.width, on: displayForPuff(cursor))
@@ -143,9 +148,48 @@ private final class PuffHand: NSView {
         guard hold != nil else { return }
         if moved { panel?.saveLocation() }
         hold = nil
-        emit(moved ? "drop" : "tap", normalized(event.locationInWindow))
+        let double = !moved && event.clickCount == 2
+        emit(moved ? "drop" : (double ? "wake" : "tap"), normalized(event.locationInWindow))
+        if double { onDouble?() }
         moved = false
         checkHitArea()
+    }
+    override func scrollWheel(with event: NSEvent) {
+        let p = normalized(event.locationInWindow)
+        guard !passThrough, hold == nil, overPet(p), event.momentumPhase.isEmpty,
+              max(abs(event.scrollingDeltaY), abs(event.scrollingDeltaX)) >= 0.8 else { return }
+        emit("tickle", p)
+    }
+    private let photoOptions: [NSPasteboard.ReadingOptionKey: Any] = [
+        .urlReadingFileURLsOnly: true,
+        .urlReadingContentsConformToTypes: [UTType.image.identifier]
+    ]
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingUpdated(sender)
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let p = normalized(sender.draggingLocation)
+        guard !passThrough, overPet(p),
+              sender.draggingSourceOperationMask.contains(.copy),
+              sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: photoOptions)
+        else { emit("sniffEnd", p); return [] }
+        emit("sniff", p)
+        return .copy
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        emit("sniffEnd", centerOfPuff)
+    }
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        emit("sniffEnd", centerOfPuff)
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer { emit("sniffEnd", centerOfPuff) }
+        guard draggingUpdated(sender) == .copy,
+              let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                                              options: photoOptions) as? [URL],
+              let url = urls.first else { return false }
+        onPhoto?(url)
+        return true
     }
     override func rightMouseDown(with event: NSEvent) {
         guard !passThrough, hold == nil, let menu = showMenu?() else { return }
@@ -163,6 +207,8 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hitTimer: Timer?
     private var menuShown = false
     private let prefs = UserDefaults.standard
+    private let pebble = Pebble()
+    private var photoTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -200,6 +246,13 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hand.autoresizingMask = [.width, .height]
         hand.pet = pet
         hand.showMenu = { [weak self] in self?.makeMenu() ?? NSMenu() }
+        hand.registerForDraggedTypes([.fileURL])
+        hand.onDouble = { [weak self] in self?.play() }
+        hand.onDragStart = { [weak self] in self?.pebble.stop() }
+        hand.onPhoto = { [weak self] url in self?.feed(url) }
+        pebble.onEvent = { [weak self] event, side in
+            self?.pet.interact(event, x: side < 0 ? 0 : 1, y: 0.78)
+        }
         host.addSubview(hand)
         pet.stepWindow = { [weak self] delta in
             guard let self, self.pet.allowRoam, !self.hand.isHolding, !self.menuShown else { return 0 }
@@ -207,7 +260,7 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "毛团"
-        status.button?.toolTip = "小栗 · 毛团"
+        status.button?.toolTip = "双击玩石子 · 按住抱抱 · 滚动挠痒 · 拖入照片喂颜色"
         status.menu = makeMenu()
         if let raw = prefs.string(forKey: "lastPlacement") {
             let p = NSPointFromString(raw)
@@ -226,9 +279,14 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidChangeScreenParameters(_ note: Notification) {
         guard let panel else { return }
+        pebble.stop()
         panel.locate(panel.frame.origin, side: panel.frame.width, on: panel.area)
     }
-    func applicationWillTerminate(_ note: Notification) { hitTimer?.invalidate() }
+    func applicationWillTerminate(_ note: Notification) {
+        hitTimer?.invalidate()
+        photoTask?.cancel()
+        pebble.stop()
+    }
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
@@ -237,6 +295,17 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             item.tag = tag
         }
+        add("玩石子（双击）", #selector(play), 3)
+        add("喂一张照片…", #selector(choosePhoto))
+        add("恢复奶油色", #selector(clearCoat), 4)
+        let hints = menu.addItem(withTitle: "怎么和它玩", action: nil, keyEquivalent: "")
+        let guide = NSMenu()
+        for text in ["按住一秒抱抱，松手让它弹起来", "在身上滚动鼠标，或用双指滑动挠痒",
+                     "分几次摸同一边，它会记得", "双击抛石子，点石子传回去", "把照片拖到身上，它会记住最近两种颜色"] {
+            guide.addItem(withTitle: text, action: nil, keyEquivalent: "")
+        }
+        hints.submenu = guide
+        menu.addItem(.separator())
         add("轻跳一下", #selector(jump))
         add("打个盹", #selector(nap))
         add("叫醒", #selector(wake))
@@ -256,6 +325,8 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menuShown = true
         menu.item(withTag: 1)?.state = pet.allowRoam ? .on : .off
         menu.item(withTag: 2)?.state = hand.passThrough ? .on : .off
+        menu.item(withTag: 3)?.title = pebble.isPlaying ? "收起石子（双击）" : "玩石子（双击）"
+        menu.item(withTag: 4)?.isHidden = !pet.hasColors
         for size in puffSizes {
             menu.item(withTag: Int(size))?.state = panel.frame.width == size ? .on : .off
         }
@@ -265,17 +336,56 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.interact(action, x: centerOfPuff.x, y: centerOfPuff.y)
     }
     @objc private func jump() { tell("jump") }
-    @objc private func nap() { tell("nap") }
+    @objc private func nap() { pebble.stop(); tell("nap") }
     @objc private func wake() { tell("wake") }
+    @objc private func play() {
+        if pebble.isPlaying { pebble.stop(); return }
+        if hand.passThrough { togglePass() }
+        pebble.start(near: panel)
+    }
+    @objc private func choosePhoto() {
+        let picker = NSOpenPanel()
+        picker.allowedContentTypes = [.image]
+        picker.prompt = "喂给小栗"
+        picker.message = "小栗只在本机提取照片的颜色，最多记住最近两种颜色。"
+        NSApp.activate(ignoringOtherApps: true)
+        picker.begin { [weak self] response in
+            if response == .OK, let url = picker.url { self?.feed(url) }
+        }
+    }
+    private func feed(_ url: URL) {
+        photoTask?.cancel()
+        photoTask = Task { [weak self] in
+            let color = await Task.detached(priority: .userInitiated) { PhotoSnack.color(at: url) }.value
+            guard !Task.isCancelled, let self else { return }
+            self.photoTask = nil
+            guard let color else {
+                let alert = NSAlert()
+                alert.messageText = "小栗没尝到颜色"
+                alert.informativeText = "换一张本机上的照片试试。支持常见的 JPEG、PNG 和 HEIC 等格式，文件需在 32 MB、6400 万像素以内。"
+                alert.runModal()
+                return
+            }
+            self.pebble.stop()
+            self.pet.taste(color)
+        }
+    }
+    @objc private func clearCoat() {
+        photoTask?.cancel()
+        photoTask = nil
+        pet.taste(nil)
+    }
     @objc private func toggleRoam() {
         pet.allowRoam.toggle()
         prefs.set(pet.allowRoam, forKey: "allowRoam")
     }
     @objc private func togglePass() {
+        pebble.stop()
         hand.passThrough.toggle()
         hand.checkHitArea()
     }
     @objc private func resizePet(_ sender: NSMenuItem) {
+        pebble.stop()
         let side = CGFloat(sender.tag)
         let origin = NSPoint(x: panel.frame.midX - side/2, y: panel.frame.minY)
         panel.locate(origin, side: side, on: panel.area)
@@ -284,6 +394,7 @@ private final class PuffApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hand.checkHitArea()
     }
     @objc private func home() {
+        pebble.stop()
         hand.passThrough = false
         panel.goHome()
         panel.orderFrontRegardless()

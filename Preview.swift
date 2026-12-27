@@ -29,17 +29,24 @@ func preview(_ backend: FurPipeline, poses: [Pose], side: Int, to target: String
 
 @main enum Preview {
     // Export an animated sample from the same simulation used in the app.
-    // The simulated cursor strokes the top of the coat twice.
+    // One hug, one tickle, then two swatches representing sea and forest.
     static func frames(_ renderer:FurPipeline, folder:String) throws {
         var animation=Motion()
+        animation.roaming=false
         let fps=24
         let size=360
-        for frame in 0..<(fps*6) {
-            let t=Float(frame)/Float(fps)
-            if t>=3.15 && t<4.5 {
-                animation.interact("move",x:0.41+0.17*sin((t-3.15)*9),y:0.32)
-            } else if frame==108 {
-                animation.interact("leave",x:0.5,y:0.5)
+        for frame in 0..<(fps*12) {
+            switch frame {
+            case 26: animation.interact("down",x:0.41,y:0.32)
+            case 54: animation.interact("tap",x:0.41,y:0.32)
+            case 80: animation.interact("tickle",x:0.63,y:0.5)
+            case 108,161: animation.interact("sniff",x:0.34,y:0.28)
+            case 125: animation.taste(SIMD3(0.04,0.62,0.98))
+            case 178: animation.taste(SIMD3(0.12,0.68,0.23))
+            case 246:
+                animation.taste(nil)
+                animation.interact("nap",x:0.5,y:0.5)
+            default: break
             }
             animation.update(1/Float(fps),step:{$0})
             try preview(renderer,poses:[animation.frame],side:size,
@@ -61,7 +68,14 @@ func preview(_ backend: FurPipeline, poses: [Pose], side: Int, to target: String
             var awake=Pose();awake.figure.y = -0.157; awake.figure.z=0.038
             var sleeping=Pose();sleeping.figure=SIMD4(0.27,-0.048,-0.052,0);sleeping.motion.y=1;sleeping.face.x=0
             var hand=Pose();hand.figure=SIMD4(0.089,-0.31,-0.125,-0.064);hand.face=SIMD4(0,1,0,0);hand.motion.z=1;hand.paw=SIMD4(-0.25,-0.423,0.8,-0.44)
-            try preview(pipe,poses:[sleeping,awake,hand],side:500,to:CommandLine.arguments[1])
+            hand.effects.x=0.55
+            var snack=Motion()
+            snack.restore(preference:0, colors:[SIMD3(0.04,0.62,0.98)])
+            snack.taste(SIMD3(0.12,0.68,0.23))
+            for _ in 0..<43 { snack.update(1/60,step:{$0}) }
+            let eating=snack.frame
+            for _ in 0..<218 { snack.update(1/60,step:{$0}) }
+            try preview(pipe,poses:[sleeping,awake,hand,eating,snack.frame],side:380,to:CommandLine.arguments[1])
             if CommandLine.arguments.count>2 {
                 try preview(pipe,poses:[awake],side:1024,to:CommandLine.arguments[2])
             }

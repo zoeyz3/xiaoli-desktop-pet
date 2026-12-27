@@ -9,6 +9,9 @@ struct Pose {
     var face = SIMD4<Float>(1, 0, 0, 0)     // openness, smile, gaze x/y
     var paw = SIMD4<Float>(0, 0, 0, 0)      // contact position, pressure, brush direction
     var motion = SIMD4<Float>(0, 0, 0, 0)   // wind, sleep, warmth, airy bounce
+    var first = SIMD4<Float>.zero           // most recent swatch, strength
+    var second = SIMD4<Float>.zero          // previous swatch, strength
+    var effects = SIMD4<Float>.zero         // heart phase, twinkle phase
 }
 
 final class FurPipeline {

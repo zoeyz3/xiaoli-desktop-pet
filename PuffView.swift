@@ -6,6 +6,7 @@ final class PuffView: MTKView, MTKViewDelegate {
     private let pipe: FurPipeline
     private let queue: MTLCommandQueue
     private var motion=Motion(seed: .random(in: 1...UInt32.max))
+    private let prefs=UserDefaults.standard
     private var last=ProcessInfo.processInfo.systemUptime
     private(set) var frames=0
     var allowRoam: Bool {
@@ -28,6 +29,12 @@ final class PuffView: MTKView, MTKViewDelegate {
         }
         queue=device.makeCommandQueue()!
         super.init(frame:frame,device:device)
+        let saved=prefs.array(forKey:"coatColors") as? [[Float]] ?? []
+        let colors=saved.compactMap { values -> SIMD3<Float>? in
+            guard values.count==3,values.allSatisfy({(0...1).contains($0)}) else {return nil}
+            return SIMD3(values)
+        }
+        motion.restore(preference:prefs.integer(forKey:"preferredSide"), colors:colors)
         colorPixelFormat = .bgra8Unorm
         clearColor=MTLClearColorMake(0,0,0,0)
         wantsLayer=true
@@ -42,8 +49,20 @@ final class PuffView: MTKView, MTKViewDelegate {
         last=ProcessInfo.processInfo.systemUptime
     }
     required init(coder:NSCoder) {fatalError("Construct with a Metal device")}
+    var hasColors: Bool { !motion.colors.isEmpty }
+    func taste(_ color:SIMD3<Float>?) {
+        motion.taste(color)
+        if hasColors {
+            prefs.set(motion.colors.map{[$0.x,$0.y,$0.z]},forKey:"coatColors")
+        } else {
+            prefs.removeObject(forKey:"coatColors")
+        }
+        preferredFramesPerSecond=60
+    }
     func interact(_ event:String,x:CGFloat,y:CGFloat) {
+        let before=motion.preference
         motion.interact(event,x:Float(x),y:Float(y))
+        if before != motion.preference {prefs.set(motion.preference,forKey:"preferredSide")}
         if event != "leave" && preferredFramesPerSecond != 60 {preferredFramesPerSecond=60}
     }
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}

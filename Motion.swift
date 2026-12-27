@@ -29,6 +29,18 @@ struct Motion {
     private var lift: Float = 0.166, landing: Float = -5
     private var stepCount = 0
     private var seed: UInt32 = 123
+    // Reversing a stroke counts at most once per visit. Crossing the
+    // whole head has no side preference.
+    private(set) var preference = 0
+    private var learnedThisVisit = false
+    private var lastWelcome: Float = -10, heartAt: Float = -10, sparkleAt: Float = -10
+    private var tickleAt: Float = -10, fedAt: Float = -10
+    private var heldClose = false
+    private var playing = false, returning = false, sniffing = false
+    private var ballSide: Float = 1, throwAt: Float = -10
+    private var coat = [SIMD3<Float>]()
+    private var coatBefore = SIMD4<Float>.zero
+    private var otherBefore = SIMD4<Float>.zero
     init(seed: UInt32 = 123) {
         self.seed = seed
         pose.figure.x=0.27
@@ -41,7 +53,9 @@ struct Motion {
         return a+(b-a)*(Float(seed>>8)/16777216)
     }
     var desiredFPS: Int {
-        if elapsed < 2 || held || elapsed-lastMove < 0.44 || elapsed-petUntil < 0.5 ||
+        if elapsed < 2 || held || sniffing || elapsed-lastMove < 0.44 || elapsed-petUntil < 0.5 ||
+            elapsed-heartAt<1.5 || elapsed-sparkleAt<1.4 || elapsed-tickleAt<1 ||
+            (playing && elapsed-throwAt<1.1) ||
             (elapsed>launch-0.19 && elapsed<launch+0.77) || elapsed-landing<0.55 {return 60}
         if elapsed<sleepUntil-0.1 && pose.motion.y>0.98 {return 12}
         return 30
@@ -64,16 +78,80 @@ struct Motion {
         distance=0
         stepCount=0
         launch = -10
+        heartAt = -10
+        sparkleAt = -10
+        tickleAt = -10
+    }
+
+    var colors: [SIMD3<Float>] { coat }
+    mutating func restore(preference: Int, colors: [SIMD3<Float>]) {
+        self.preference = min(5,max(-5,preference))
+        coat = Array(colors.prefix(2))
+        pose.first = coat.isEmpty ? .zero : SIMD4(coat[0],0.81)
+        pose.second = coat.count<2 ? .zero : SIMD4(coat[1],0.57)
+    }
+    mutating func taste(_ color: SIMD3<Float>?) {
+        sniffing=false
+        coatBefore=pose.first
+        otherBefore=pose.second
+        fedAt=elapsed
+        if let color {
+            coat = [color] + coat.prefix(1)
+            if coatBefore.w==0 {coatBefore=SIMD4(color,0)}
+            if otherBefore.w==0 && coat.count==2 {otherBefore=SIMD4(coat[1],0)}
+            wake()
+            nextWalk=elapsed+8
+            petUntil=elapsed+0.9
+            leaning = -1
+            sparkleAt=elapsed
+            spring(peak:0.12)
+        } else {
+            coat.removeAll()
+        }
+    }
+    private mutating func shiftColors(_ age: Float) {
+        // The first tint blossoms over the crown. The earlier one settles
+        // on the other cheek so the two hues never average into grey.
+        let a=smooth(0,1.45,age)
+        let b=smooth(0.18,2.4,age)
+        let bloom=1-smooth(1.45,3.7,age)
+        var first=coatBefore
+        var second=otherBefore
+        first.w=0
+        second.w=0
+        if let newest=coat.first {first=SIMD4(newest,0.81+0.19*bloom)}
+        if coat.count==2 {second=SIMD4(coat[1],0.57)}
+        pose.first = coatBefore + (first-coatBefore)*a
+        pose.second = otherBefore + (second-otherBefore)*b
     }
 
     mutating func interact(_ action:String, x:Float, y:Float) {
         let p=SIMD2<Float>(x*2-1,y*2-1)
         switch action {
+        case "sniff":
+            if !sniffing {wake()}
+            sniffing=true
+            target=p
+            petUntil = -9
+            nextWalk=elapsed+5
+            distance=0
+        case "sniffEnd":
+            sniffing=false
         case "leave":
             hover=false
+            sniffing=false
             direction=0
             lastTouch=elapsed
         case "move":
+            if !hover && elapsed-lastTouch>1.0 {
+                learnedThisVisit=false
+                if !playing && abs(preference)>=3 && elapsed-lastWelcome>8 {
+                    leaning=preference>0 ? 1 : -1
+                    lastWelcome=elapsed
+                    petUntil=elapsed+0.94
+                    heartAt=elapsed
+                }
+            }
             if !hover || elapsed-lastMove>0.58 {
                 direction=0
                 origin=p.x
@@ -96,6 +174,11 @@ struct Motion {
                 extreme=p.x
             } else if (p.x-extreme)*direction < -0.074, elapsed-strokeStart>0.06 {
                 leaning=(origin+extreme)<0 ? -1:1
+                if !learnedThisVisit && !playing && abs(origin+extreme)>0.24 {
+                    preference=min(5,max(-5,preference+Int(leaning)))
+                    learnedThisVisit=true
+                }
+                if elapsed-strokeStart>0.42 && elapsed-heartAt>2.5 {heartAt=elapsed}
                 direction = -direction
                 origin=extreme
                 extreme=p.x
@@ -106,7 +189,11 @@ struct Motion {
             wake()
             lastTouch=elapsed
             target=p
-            if action=="down" { strokeStart=elapsed }
+            if action=="down" {
+                strokeStart=elapsed
+                heldClose=false
+                leaning=p.x>0 ? 1 : -1
+            }
             held=true
             hover=true
             dragging=action=="drag"
@@ -126,9 +213,40 @@ struct Motion {
             } else if action=="tap" && elapsed-strokeStart>0.62 {
                 petUntil=elapsed+1.4
                 leaning=p.x>0 ? 1:-1
+                if !heldClose {heartAt=elapsed}
+                spring(peak:0.107)
             } else if action != "wake" {
                 spring(peak:action=="jump" ? 0.205:0.151)
             }
+        case "tickle":
+            guard !held && elapsed-tickleAt>0.85 else {break}
+            wake()
+            nextWalk=elapsed+6
+            tickleAt=elapsed
+            leaning=p.x>0 ? 1 : -1
+            petUntil=elapsed+0.72
+            sparkleAt=elapsed
+            spring(peak:0.075)
+        case "serve","returning","catch":
+            wake()
+            playing=true
+            ballSide=p.x>0 ? 1 : -1
+            stepCount=0
+            distance=0
+            returning=action=="returning"
+            if action=="catch" {
+                petUntil=elapsed+0.42
+                landing=elapsed
+                leaning=ballSide
+                heartAt=elapsed
+            } else {
+                throwAt=elapsed
+                petUntil = -9
+                if action=="serve" {spring(peak:0.105)}
+            }
+        case "end":
+            playing=false
+            nextWalk=elapsed+6
         case "nap": rest(60)
         default: break
         }
@@ -138,7 +256,14 @@ struct Motion {
         let dt=max(0,min(0.085,seconds))
         elapsed+=dt
         let t=elapsed
-        if t>nextNap && !held && t-lastMove>6 {rest(random(15,30))}
+        if t>nextNap && !held && !playing && !sniffing && t-lastMove>6 {rest(random(15,30))}
+        if held && !dragging && !heldClose && t-strokeStart>0.62 {
+            heldClose=true
+            heartAt=t
+        }
+        if t-fedAt<4 {shiftColors(t-fedAt)}
+        pose.effects.x=max(0,1-(t-heartAt)/1.48)
+        pose.effects.y=max(0,1-(t-sparkleAt)/1.32)
         let asleep=t<sleepUntil
         let inside=hover && t-lastMove<4.0
         let rubbing=t<petUntil || (held && !dragging && t-strokeStart>0.36)
@@ -147,7 +272,7 @@ struct Motion {
             look=SIMD2<Float>(sign*random(0.10,0.73),random(-0.51,0.39))
             nextLook=t+random(2.3,5.8)
         }
-        if t>nextWalk && !hover && !held && !asleep && roaming && !rubbing {
+        if t>nextWalk && !hover && !held && !asleep && roaming && !rubbing && !playing && !sniffing {
             if stepCount==0 {
                 if abs(offset)>0.11 { heading=offset>0 ? -1:1 }
                 stepCount=random(0,1)>0.3 ? 2:1
@@ -180,6 +305,11 @@ struct Motion {
         let drift=distance*jumping
         let focus:SIMD2<Float> = inside ? target*SIMD2<Float>(1.50,1.19) : look
         var gaze=focus
+        if playing && !held {
+            let flight=min(1,(t-throwAt)/(returning ? 0.56:0.50))
+            gaze=SIMD2(ballSide*0.96,0.54-0.65*sin(.pi*flight))
+        }
+        if sniffing { gaze=SIMD2(target.x*1.45,target.y-0.26) }
         gaze.x+=2.35*drift
         if asleep {gaze=SIMD2<Float>(0,0)}
         let z=damp(pose.motion.y,asleep ? 1:0,asleep ? 0.52:0.19,dt)
@@ -190,7 +320,7 @@ struct Motion {
         var squash:Float=z*0.268+breathing+happy*0.066
         if held {squash += dragging ? -0.027:0.115}
         pose.figure.x=damp(pose.figure.x,squash,0.091,dt)
-        let liftTarget:Float=dragging ? 0.105:(happy*0.033)
+        let liftTarget:Float=sniffing ? 0.09+0.028*sin(t*14) : (dragging ? 0.105:(happy*0.033))
         pose.frame.w=damp(pose.frame.w,liftTarget,0.077,dt)
         pose.frame.z=damp(pose.frame.z,happy*leaning*0.089+gaze.x*0.023,0.155,dt)
         let idleLean:Float = -0.082 + 0.075*sin(t*0.83)+0.066*sin(t*1.75)
@@ -220,6 +350,13 @@ struct Motion {
         var p=pose
         p.frame.w+=impulse.x
         p.figure.x+=impulse.y
+        let age=elapsed-tickleAt
+        if age<0.84 {
+            let wiggle=sin(age*27)*(1-smooth(0.22,0.84,age))
+            p.figure.y+=0.31*wiggle
+            p.frame.z+=0.073*wiggle
+            p.motion.x-=0.76*wiggle
+        }
         return p
     }
 }
